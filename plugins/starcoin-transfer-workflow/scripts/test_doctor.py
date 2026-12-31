@@ -1,12 +1,64 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from doctor import json_rpc, live_rpc_checks, redacted_url_repr, select_socket_candidate
+from doctor import (
+    json_rpc,
+    launcher_available,
+    live_rpc_checks,
+    redacted_url_repr,
+    select_socket_candidate,
+)
+
+
+class DoctorLauncherTests(unittest.TestCase):
+    def test_source_launch_requires_a_manifest_file(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            manifest = Path(home) / "Cargo.toml"
+            self.assertFalse(launcher_available(None, manifest))
+            self.assertFalse(launcher_available(None, Path(home)))
+            manifest.touch()
+            self.assertTrue(launcher_available(None, manifest))
+
+    def test_explicit_launchers_must_be_executable_even_in_a_source_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            non_executable = Path(home) / "not-executable"
+            non_executable.touch()
+            for override, expected in (
+                (str(Path(home) / "missing"), False),
+                (str(non_executable), False),
+                (home, False),
+                (sys.executable, True),
+                (Path(sys.executable).name, True),
+            ):
+                with self.subTest(override=override):
+                    result = subprocess.run(
+                        [sys.executable, str(Path(__file__).with_name("doctor.py")), "--json"],
+                        env={
+                            "HOME": home,
+                            "PATH": str(Path(sys.executable).parent),
+                            "STARCOIN_NODE_CLI_BIN": override,
+                            "STARMASKD_BIN": override,
+                            "LOCAL_ACCOUNT_AGENT_BIN": override,
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    checks = json.loads(result.stdout)["checks"]
+                    by_name = {item["name"]: item["ok"] for item in checks}
+                    names = ("node cli binary", "starmaskd launcher", "local-account-agent launcher")
+                    self.assertEqual(
+                        {name: by_name[name] for name in names}, dict.fromkeys(names, expected)
+                    )
+                    self.assertNotIn("node cli manifest", by_name)
 
 
 class DoctorSocketSelectionTests(unittest.TestCase):

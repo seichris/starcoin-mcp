@@ -80,6 +80,14 @@ def resolve_binary(env_name: str, binary_name: str) -> str | None:
     return shutil.which(binary_name)
 
 
+def launcher_available(binary: str | None, manifest: Path) -> bool:
+    # The clients only use cargo when no binary was selected. A broken override
+    # must not be masked by a source checkout.
+    if binary is not None:
+        return shutil.which(binary) is not None
+    return manifest.is_file()
+
+
 def platform_paths() -> tuple[Path, Path, Path, Path]:
     node_candidates = platform_node_config_candidates()
     wallet_candidates = platform_wallet_config_candidates()
@@ -501,7 +509,7 @@ def main() -> int:
         results.append(
             check(
                 "node cli manifest",
-                node_manifest.exists(),
+                launcher_available(node_bin, node_manifest),
                 str(node_manifest),
                 "Override with STARCOIN_NODE_CLI_MANIFEST or STARCOIN_TRANSFER_WORKSPACE_ROOT if the source tree moved.",
             )
@@ -510,9 +518,9 @@ def main() -> int:
         results.append(
             check(
                 "node cli binary",
-                True,
+                launcher_available(node_bin, node_manifest),
                 str(node_bin),
-                "Unset STARCOIN_NODE_CLI_BIN if you want doctor.py to validate the source-tree manifest instead.",
+                "Set STARCOIN_NODE_CLI_BIN to an executable or unset it to use automatic discovery.",
             )
         )
 
@@ -528,13 +536,13 @@ def main() -> int:
             [
                 check(
                     "starmaskd launcher",
-                    starmaskd_bin is not None or DEFAULT_STARMASKD_MANIFEST.exists(),
+                    launcher_available(starmaskd_bin, DEFAULT_STARMASKD_MANIFEST),
                     str(starmaskd_bin or DEFAULT_STARMASKD_MANIFEST),
                     "Install starmaskd on PATH, export STARMASKD_BIN, or point STARCOIN_TRANSFER_WORKSPACE_ROOT at a source tree that contains crates/starmaskd.",
                 ),
                 check(
                     "local-account-agent launcher",
-                    local_agent_bin is not None or DEFAULT_LOCAL_AGENT_MANIFEST.exists(),
+                    launcher_available(local_agent_bin, DEFAULT_LOCAL_AGENT_MANIFEST),
                     str(local_agent_bin or DEFAULT_LOCAL_AGENT_MANIFEST),
                     "Install local-account-agent on PATH, export LOCAL_ACCOUNT_AGENT_BIN, or point STARCOIN_TRANSFER_WORKSPACE_ROOT at a source tree that contains crates/starmask-local-account-agent.",
                 ),
