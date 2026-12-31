@@ -80,11 +80,21 @@ def resolve_binary(env_name: str, binary_name: str) -> str | None:
     return shutil.which(binary_name)
 
 
+def find_executable(command: str) -> str | None:
+    # On POSIX the clients change cwd before exec, including for relative PATH entries.
+    if os.name != "posix":
+        return shutil.which(command)
+    if os.path.dirname(command):
+        return shutil.which(os.path.join(WORKSPACE_ROOT, command))
+    search_path = os.pathsep.join(os.path.join(WORKSPACE_ROOT, p) for p in os.get_exec_path())
+    return shutil.which(command, path=search_path)
+
+
 def launcher_available(binary: str | None, manifest: Path) -> bool:
     # The clients only use cargo when no binary was selected. A broken override
     # must not be masked by a source checkout.
     if binary is not None:
-        return shutil.which(binary) is not None
+        return find_executable(binary) is not None
     return manifest.is_file()
 
 
@@ -458,7 +468,6 @@ def main() -> int:
     starmaskd_bin = resolve_binary("STARMASKD_BIN", "starmaskd")
     local_agent_bin = resolve_binary("LOCAL_ACCOUNT_AGENT_BIN", "local-account-agent")
     node_uses_source_launch = node_bin is None
-    requires_cargo = node_uses_source_launch
 
     node_manifest = Path(
         os.environ.get("STARCOIN_NODE_CLI_MANIFEST", str(DEFAULT_NODE_MANIFEST))
@@ -496,13 +505,22 @@ def main() -> int:
         ),
     ]
 
-    if requires_cargo:
+    daemon_ok, daemon_detail = socket_reachable(daemon_socket_path)
+    socket_cleanup_result = None
+    if args.cleanup_stale_socket and not daemon_ok:
+        socket_cleanup_result = cleanup_stale_socket(daemon_socket_path, daemon_detail)
+        if socket_cleanup_result is not None:
+            daemon_ok, daemon_detail = socket_reachable(daemon_socket_path)
+
+    wallet_uses_source = not daemon_ok and (starmaskd_bin is None or local_agent_bin is None)
+    if node_uses_source_launch or wallet_uses_source:
+        cargo = find_executable("cargo")
         results.append(
             check(
                 "cargo binary",
-                shutil.which("cargo") is not None,
-                shutil.which("cargo") or "cargo is not on PATH",
-                "The script-driven transfer path launches starcoin-node-cli from source through cargo run when no installed binary is available.",
+                cargo is not None,
+                cargo or "cargo is not on PATH",
+                "Install cargo or provide executables for the node CLI and wallet launchers.",
             )
         )
     if node_uses_source_launch:
@@ -523,13 +541,6 @@ def main() -> int:
                 "Set STARCOIN_NODE_CLI_BIN to an executable or unset it to use automatic discovery.",
             )
         )
-
-    daemon_ok, daemon_detail = socket_reachable(daemon_socket_path)
-    socket_cleanup_result = None
-    if args.cleanup_stale_socket and not daemon_ok:
-        socket_cleanup_result = cleanup_stale_socket(daemon_socket_path, daemon_detail)
-        if socket_cleanup_result is not None:
-            daemon_ok, daemon_detail = socket_reachable(daemon_socket_path)
 
     if not daemon_ok:
         results.extend(

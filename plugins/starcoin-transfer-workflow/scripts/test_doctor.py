@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,6 @@ from unittest.mock import patch
 
 from doctor import (
     json_rpc,
-    launcher_available,
     live_rpc_checks,
     redacted_url_repr,
     select_socket_candidate,
@@ -19,46 +19,84 @@ from doctor import (
 
 
 class DoctorLauncherTests(unittest.TestCase):
-    def test_source_launch_requires_a_manifest_file(self) -> None:
-        with tempfile.TemporaryDirectory() as home:
-            manifest = Path(home) / "Cargo.toml"
-            self.assertFalse(launcher_available(None, manifest))
-            self.assertFalse(launcher_available(None, Path(home)))
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.workspace = self.home / "repo"
+        self.workspace.mkdir()
+        for crate in ("starmaskd", "starmask-local-account-agent"):
+            manifest = self.workspace / "starmask-runtime" / "crates" / crate / "Cargo.toml"
+            manifest.parent.mkdir(parents=True)
             manifest.touch()
-            self.assertTrue(launcher_available(None, manifest))
+        self.tool = self.workspace / "tool.exe"
+        self.tool.touch(mode=0o755)
+
+    def run_doctor(self, **overrides: str) -> dict[str, bool]:
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "PATHEXT") if k in os.environ}
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().with_name("doctor.py")), "--json"],
+            cwd=self.home,
+            env={
+                **env,
+                "HOME": str(self.home),
+                "USERPROFILE": str(self.home),
+                "PATH": str(self.workspace),
+                "STARCOIN_TRANSFER_WORKSPACE_ROOT": str(self.workspace),
+                **overrides,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)  # No daemon or configs.
+        return {item["name"]: item["ok"] for item in json.loads(result.stdout)["checks"]}
 
     def test_explicit_launchers_must_be_executable_even_in_a_source_checkout(self) -> None:
-        with tempfile.TemporaryDirectory() as home:
-            non_executable = Path(home) / "not-executable"
-            non_executable.touch()
-            for override, expected in (
-                (str(Path(home) / "missing"), False),
-                (str(non_executable), False),
-                (home, False),
-                (sys.executable, True),
-                (Path(sys.executable).name, True),
-            ):
-                with self.subTest(override=override):
-                    result = subprocess.run(
-                        [sys.executable, str(Path(__file__).with_name("doctor.py")), "--json"],
-                        env={
-                            "HOME": home,
-                            "PATH": str(Path(sys.executable).parent),
-                            "STARCOIN_NODE_CLI_BIN": override,
-                            "STARMASKD_BIN": override,
-                            "LOCAL_ACCOUNT_AGENT_BIN": override,
-                        },
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    checks = json.loads(result.stdout)["checks"]
-                    by_name = {item["name"]: item["ok"] for item in checks}
-                    names = ("node cli binary", "starmaskd launcher", "local-account-agent launcher")
-                    self.assertEqual(
-                        {name: by_name[name] for name in names}, dict.fromkeys(names, expected)
-                    )
-                    self.assertNotIn("node cli manifest", by_name)
+        non_executable = self.home / "not-executable"
+        non_executable.touch()
+        cases = [
+            (str(self.home / "missing"), False),
+            (str(non_executable), False),
+            (str(self.home), False),
+            (str(self.tool), True),
+            (self.tool.name, True),
+        ]
+        if os.name == "posix":
+            cases.extend([("./tool.exe", True), ("./repo/tool.exe", False)])
+        for override, expected in cases:
+            with self.subTest(override=override):
+                checks = self.run_doctor(
+                    STARCOIN_NODE_CLI_BIN=override,
+                    STARMASKD_BIN=override,
+                    LOCAL_ACCOUNT_AGENT_BIN=override,
+                )
+                names = ("node cli binary", "starmaskd launcher", "local-account-agent launcher")
+                self.assertEqual(
+                    {name: checks[name] for name in names}, dict.fromkeys(names, expected)
+                )
+                self.assertNotIn("node cli manifest", checks)
+                self.assertNotIn("cargo binary", checks)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX resolves PATH relative to child cwd")
+    def test_relative_path_entries_use_the_launch_directory(self) -> None:
+        checks = self.run_doctor(STARCOIN_NODE_CLI_BIN=self.tool.name, PATH=".")
+        self.assertTrue(checks["node cli binary"])
+
+    def test_source_launch_requires_a_manifest_file(self) -> None:
+        checks = self.run_doctor(STARCOIN_NODE_CLI_MANIFEST=str(self.workspace))
+        self.assertFalse(checks["node cli manifest"])
+        manifest = self.workspace / "Cargo.toml"
+        manifest.touch()
+        checks = self.run_doctor(STARCOIN_NODE_CLI_MANIFEST=str(manifest))
+        self.assertTrue(checks["node cli manifest"])
+
+    def test_wallet_source_launch_requires_cargo_even_with_installed_node_cli(self) -> None:
+        checks = self.run_doctor(STARCOIN_NODE_CLI_BIN=str(self.tool))
+        self.assertTrue(checks["node cli binary"])
+        self.assertFalse(checks["cargo binary"])
+        self.assertTrue(checks["starmaskd launcher"])
+        self.assertTrue(checks["local-account-agent launcher"])
 
 
 class DoctorSocketSelectionTests(unittest.TestCase):
